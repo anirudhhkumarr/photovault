@@ -20,6 +20,8 @@ export function createVaultPipeline(services) {
     vaultQueue.enqueue('ENCODE_CONTAINER', cluster);
   }
 
+  const inFlightHashes = new Set();
+
   // Define Handlers using the new Composable PipelineRouter
   router.use('ANALYZE_PHOTO', async (task, context) => {
     const file = task.payload.file;
@@ -29,13 +31,15 @@ export function createVaultPipeline(services) {
     
     const hash = await services.db.getFileHash(file);
     
-    // Deduplication check
+    // Deduplication check — also check in-flight concurrent analyses
     const existingPhoto = await services.db.getPhoto(hash);
-    if (existingPhoto) {
+    if (existingPhoto || inFlightHashes.has(hash)) {
       context.queue.dispatchEvent(new CustomEvent('vault:progress', { detail: { itemIds: [skeletonId], state: 'duplicate' } }));
       context.queue.complete(task.id, { isDuplicate: true, skeletonId });
       return;
     }
+    
+    inFlightHashes.add(hash);
 
     const bitmap = await services.image.createImageBitmap(file);
     const features = await services.phash.analyzeVisualFeatures(file);
@@ -85,6 +89,7 @@ export function createVaultPipeline(services) {
         syncStatus: 'packing'
       };
       await services.db.addPhoto(dbPhoto);
+      inFlightHashes.delete(photo.id);
       cluster[i] = dbPhoto;
     }
     
@@ -133,11 +138,10 @@ export function createVaultPipeline(services) {
         fullPhotos: photos
       });
       
-      // SUCCESS! Mark as synced and delete heavy local blob
+      // SUCCESS! Mark as synced, keep local blob for offline browsing
       for (const p of photos) {
         await services.db.addPhoto({ ...p, syncStatus: 'synced' });
       }
-      await services.db.deleteVideo(containerId);
       
       context.queue.complete(task.id, { containerId, originalTotalBytes, photos });
     } catch (err) {

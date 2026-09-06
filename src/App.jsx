@@ -34,7 +34,7 @@ function App() {
   const [totalSavedBytes, setTotalSavedBytes] = useState(0);
   const [isSyncing, setIsSyncing] = useState(false);
   const [progressMsg, setProgressMsg] = useState('');
-  const [uploadStats, setUploadStats] = useState({ active: false, completed: 0, total: 0 });
+  const [uploadStats, setUploadStats] = useState({ active: false, analyzed: 0, encoded: 0, uploaded: 0, total: 0 });
   const photoUpdatesQueue = useRef(new Map());
   const loadingVaultsRef = useRef(new Set());
   const containerCacheRef = useRef(new Map());
@@ -46,9 +46,43 @@ function App() {
     try {
       const storedPhotos = await services.db.getAllPhotos();
       if (storedPhotos && storedPhotos.length > 0) {
-        // Sort by newest first
-        storedPhotos.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
-        setPhotos(storedPhotos);
+        setPhotos(prev => {
+          const storedIds = new Set(storedPhotos.map(p => p.id));
+          const storedSkeletonIds = new Set(storedPhotos.map(p => p.skeletonId).filter(Boolean));
+          
+          // Preserve actively uploading in-memory photos that are not yet stored in DB
+          const uploading = prev.filter(p => 
+            p.isSkeleton && 
+            p.file && 
+            !storedIds.has(p.id) && 
+            !storedIds.has(p.skeletonId) &&
+            !storedSkeletonIds.has(p.skeletonId) &&
+            !storedSkeletonIds.has(p.id)
+          );
+          
+          const uploadingKeys = new Set(uploading.flatMap(p => [p.id, p.skeletonId].filter(Boolean)));
+          
+          const dbFiltered = storedPhotos.filter(p => 
+            !uploadingKeys.has(p.id) && 
+            !uploadingKeys.has(p.skeletonId)
+          );
+          
+          const merged = [...uploading, ...dbFiltered];
+          
+          // Ensure uniqueness by id and skeletonId
+          const seen = new Set();
+          const unique = [];
+          for (const item of merged) {
+            const key = item.id || item.skeletonId;
+            if (!seen.has(key)) {
+              seen.add(key);
+              unique.push(item);
+            }
+          }
+          
+          // Sort by newest first
+          return unique.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+        });
         
         const allVideos = await services.db.initDB().then(db => db.getAll('videos'));
         
@@ -144,27 +178,46 @@ function App() {
         const photoData = task.result;
         if (photoData.isDuplicate) {
           // Immediately drop duplicates from the UI
-          setPhotos(prev => prev.filter(p => p.skeletonId !== photoData.skeletonId));
+          photoUpdatesQueue.current.delete(photoData.skeletonId);
+          setPhotos(prev => prev.filter(p => p.skeletonId !== photoData.skeletonId && p.id !== photoData.skeletonId));
+          setUploadStats(prev => ({ ...prev, analyzed: prev.analyzed + 1, encoded: prev.encoded + 1, uploaded: prev.uploaded + 1 }));
           return;
         }
         photoUpdatesQueue.current.set(photoData.skeletonId, photoData);
+        setUploadStats(prev => ({ ...prev, analyzed: prev.analyzed + 1 }));
       }
       
+      if (task.type === 'ENCODE_CONTAINER') {
+        const { result } = task;
+        // The VaultQueue automatically enqueues UPLOAD_CONTAINER, so we just wait
+        // But we should update the UI to show they are uploading
+        result.photos.forEach(photo => {
+          photoUpdatesQueue.current.set(photo.skeletonId, { syncStatus: 'uploading' });
+        });
+        setUploadStats(prev => ({ ...prev, encoded: prev.encoded + (result.photos ? result.photos.length : 0) }));
+      }
+
       if (task.type === 'UPLOAD_CONTAINER') {
         const { originalTotalBytes, photos } = task.result;
         setTotalSavedBytes(prev => prev + (originalTotalBytes * 0.85));
         
         setUploadStats(prev => {
           if (!prev.active) return prev;
-          const newCompleted = prev.completed + (photos ? photos.length : 0);
+          const newUploaded = prev.uploaded + (photos ? photos.length : 0);
           return {
             ...prev,
-            completed: newCompleted,
-            active: newCompleted < prev.total
+            uploaded: newUploaded,
+            active: newUploaded < prev.total
           };
         });
         
-        loadData(); // Reload photos to update syncStatus to 'synced'
+        if (photos) {
+          photos.forEach(photo => {
+            photoUpdatesQueue.current.set(photo.skeletonId, { syncStatus: 'synced', isSkeleton: false });
+          });
+        }
+        
+        loadData(); // Reload photos to update UI with real DB records
       }
     };
 
@@ -174,7 +227,8 @@ function App() {
       if (itemIds && state) {
         itemIds.forEach(id => {
           if (state === 'duplicate') {
-             setPhotos(prev => prev.filter(p => p.skeletonId !== id));
+             photoUpdatesQueue.current.delete(id);
+             setPhotos(prev => prev.filter(p => p.skeletonId !== id && p.id !== id));
           } else {
              photoUpdatesQueue.current.set(id, { syncStatus: state });
           }
@@ -245,7 +299,9 @@ function App() {
       
       setUploadStats(prev => ({
         active: true,
-        completed: prev.active ? prev.completed : 0,
+        analyzed: prev.active ? prev.analyzed : 0,
+        encoded: prev.active ? prev.encoded : 0,
+        uploaded: prev.active ? prev.uploaded : 0,
         total: (prev.active ? prev.total : 0) + imageFiles.length
       }));
 
@@ -285,9 +341,16 @@ function App() {
         url = URL.createObjectURL(photo.file);
         isBlobUrl = true;
       } else {
-        // Fetch container from Google Drive and extract frame
-        const { blob, mimeType } = await services.drive.downloadContainer(photo.videoId);
-        const dataUrl = await services.encoder.extractFrame(blob, photo.frameIndex, photo.mimeType);
+        // Try local IndexedDB first, then fall back to Google Drive
+        let containerBlob;
+        const localVideo = await services.db.getVideo(photo.videoId);
+        if (localVideo && localVideo.blob) {
+          containerBlob = localVideo.blob;
+        } else {
+          const res = await services.drive.downloadContainer(photo.videoId);
+          containerBlob = res.blob;
+        }
+        const dataUrl = await services.encoder.extractFrame(containerBlob, photo.frameIndex, photo.mimeType);
         url = dataUrl;
       }
       
@@ -326,8 +389,15 @@ function App() {
       if (containerCacheRef.current.has(photo.videoId)) {
         blob = containerCacheRef.current.get(photo.videoId);
       } else {
-        const res = await services.drive.downloadContainer(photo.videoId);
-        blob = res.blob;
+        // Try local IndexedDB first (containers are stored locally during upload)
+        const localVideo = await services.db.getVideo(photo.videoId);
+        if (localVideo && localVideo.blob) {
+          blob = localVideo.blob;
+        } else {
+          // Fall back to Google Drive
+          const res = await services.drive.downloadContainer(photo.videoId);
+          blob = res.blob;
+        }
         
         containerCacheRef.current.set(photo.videoId, blob);
         // Prevent memory leak by keeping max 3 containers in memory (~30MB)
@@ -438,13 +508,27 @@ function App() {
           </div>
           
           {uploadStats.active && (
-            <div style={{ width: '100%', marginTop: '0.5rem' }}>
-              <div style={{ width: '100%', height: '6px', backgroundColor: 'var(--glass-border)', borderRadius: '3px', overflow: 'hidden' }}>
-                <div style={{ width: `${Math.min(100, (uploadStats.completed / uploadStats.total) * 100)}%`, height: '100%', backgroundColor: 'var(--primary)', transition: 'width 0.3s ease' }}></div>
+            <div style={{ backgroundColor: 'var(--glass-bg)', padding: '1rem', borderRadius: '8px', border: '1px solid var(--glass-border)' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '0.5rem', alignItems: 'center' }}>
+                <span style={{ fontSize: '14px', fontWeight: 500 }}>Upload Progress</span>
+                <span className="spinner" style={{ width: '16px', height: '16px', borderWidth: '2px' }}></span>
               </div>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '0.5rem' }}>
-                <span style={{ fontSize: '13px', color: 'var(--text-muted)' }}>{uploadStats.completed} of {uploadStats.total} photos completed</span>
-                <span style={{ fontSize: '13px', color: 'var(--text-muted)' }}>{Math.round((uploadStats.completed / uploadStats.total) * 100)}%</span>
+              
+              {(() => {
+                const totalPhases = uploadStats.total * 3;
+                const completedPhases = uploadStats.analyzed + uploadStats.encoded + uploadStats.uploaded;
+                const pct = totalPhases > 0 ? Math.min(100, (completedPhases / totalPhases) * 100) : 0;
+                return (
+                  <div style={{ height: '4px', backgroundColor: 'var(--bg-color)', borderRadius: '2px', overflow: 'hidden', marginBottom: '0.5rem' }}>
+                    <div style={{ width: `${pct}%`, height: '100%', backgroundColor: 'var(--primary)', transition: 'width 0.3s ease' }}></div>
+                  </div>
+                );
+              })()}
+              <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                <span style={{ fontSize: '13px', color: 'var(--text-muted)' }}>{uploadStats.uploaded} of {uploadStats.total} photos uploaded</span>
+                <span style={{ fontSize: '13px', color: 'var(--text-muted)' }}>
+                  {Math.round(((uploadStats.analyzed + uploadStats.encoded + uploadStats.uploaded) / (uploadStats.total * 3 || 1)) * 100)}%
+                </span>
               </div>
             </div>
           )}

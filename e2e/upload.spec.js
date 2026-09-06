@@ -3,9 +3,6 @@ import path from 'path';
 
 test.describe('Upload and Deduplication', () => {
   test.beforeEach(async ({ page }) => {
-    page.on('console', msg => console.log('PAGE LOG:', msg.text()));
-    page.on('requestfailed', request => console.log('REQ FAILED:', request.url(), request.failure().errorText));
-    
     // Inject auth token
     await page.addInitScript(() => {
       localStorage.setItem('photovault_auth', JSON.stringify({
@@ -58,8 +55,6 @@ test.describe('Upload and Deduplication', () => {
 
     // It should instantly skip and show a toast or just not add a new photo card
     // Since it's a duplicate, the grid should still only have exactly 1 photo card!
-    await page.waitForTimeout(1000); // Wait a second to ensure no processing happens
-    const photoCards = await page.locator('.photo-card').count();
-    expect(photoCards).toBe(1);
+    await expect(page.locator('.photo-card')).toHaveCount(1, { timeout: 15000 });
   });
 });

@@ -1,5 +1,6 @@
 import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
+import { playwright } from '@vitest/browser-playwright'
 
 // https://vitejs.dev/config/
 export default defineConfig({
@@ -12,8 +13,8 @@ export default defineConfig({
     exclude: ['node_modules', 'e2e'],
     browser: {
       enabled: true,
-      name: 'chromium',
-      provider: 'playwright',
+      provider: playwright(),
+      instances: [{ browser: 'chromium' }],
       // Disable screenshot failures as per spec
       screenshotFailures: false,
     }
